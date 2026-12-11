@@ -33,7 +33,9 @@ export function trimTransparent(image) {
     const tmp = document.createElement('canvas');
     tmp.width = w0;
     tmp.height = h0;
-    const tctx = tmp.getContext('2d');
+    // willReadFrequently keeps this canvas CPU-backed: we read its pixels back
+    // immediately, and a GPU-backed canvas would force a slow readback.
+    const tctx = tmp.getContext('2d', { willReadFrequently: true });
     tctx.drawImage(image, 0, 0);
 
     let data;
@@ -41,14 +43,14 @@ export function trimTransparent(image) {
         data = tctx.getImageData(0, 0, w0, h0).data;
     } catch (e) {
         // Cross-origin tainted; fall back to using the raw image as-is.
-        return { canvas: tmp, width: w0, height: h0 };
+        return { canvas: tmp, width: w0, height: h0, pixels: null };
     }
 
     let minX = w0, minY = h0, maxX = -1, maxY = -1;
     for (let y = 0; y < h0; y++) {
+        const row = y * w0 * 4;
         for (let x = 0; x < w0; x++) {
-            const a = data[(y * w0 + x) * 4 + 3];
-            if (a > 12) {
+            if (data[row + x * 4 + 3] > 12) {
                 if (x < minX) minX = x;
                 if (y < minY) minY = y;
                 if (x > maxX) maxX = x;
@@ -57,15 +59,42 @@ export function trimTransparent(image) {
         }
     }
     if (maxX < 0) {
-        return { canvas: tmp, width: w0, height: h0 };
+        return { canvas: tmp, width: w0, height: h0, pixels: { data, width: w0, height: h0 } };
     }
     const cw = maxX - minX + 1;
     const ch = maxY - minY + 1;
+    // Copy into a regular (GPU-eligible) canvas: `tmp` is CPU-backed for the
+    // readback and would be a slow drawImage source later.
     const out = document.createElement('canvas');
     out.width = cw;
     out.height = ch;
     out.getContext('2d').drawImage(tmp, minX, minY, cw, ch, 0, 0, cw, ch);
-    return { canvas: out, width: cw, height: ch };
+    if (cw === w0 && ch === h0) {
+        // Already tight (shipped PNGs are pre-trimmed) — reuse the readback as-is.
+        return { canvas: out, width: cw, height: ch, pixels: { data, width: w0, height: h0 } };
+    }
+    // Crop the already-read pixels instead of reading the new canvas back.
+    const cropped = new Uint8ClampedArray(cw * ch * 4);
+    for (let y = 0; y < ch; y++) {
+        const src = ((y + minY) * w0 + minX) * 4;
+        cropped.set(data.subarray(src, src + cw * 4), y * cw * 4);
+    }
+    return { canvas: out, width: cw, height: ch, pixels: { data: cropped, width: cw, height: ch } };
+}
+
+/**
+ * Pixel access for the detectors below. Every asset's pixels are read back
+ * ONCE (in trimTransparent) and shared, instead of each detector issuing its
+ * own getImageData — readbacks were the bulk of per-asset load cost.
+ */
+function pixelsOf(canvas, pixels) {
+    if (pixels) return pixels;
+    try {
+        const { width, height } = canvas;
+        return { data: canvas.getContext('2d').getImageData(0, 0, width, height).data, width, height };
+    } catch {
+        return null;
+    }
 }
 
 /**
@@ -82,15 +111,10 @@ export function trimTransparent(image) {
  * post, a free-standing prop). Callers fall back to a simple width-fit
  * anchor in that case.
  */
-function detectVisualBase(trimmedCanvas) {
-    const w = trimmedCanvas.width;
-    const h = trimmedCanvas.height;
-    let data;
-    try {
-        data = trimmedCanvas.getContext('2d').getImageData(0, 0, w, h).data;
-    } catch {
-        return null;
-    }
+function detectVisualBase(trimmedCanvas, pixels) {
+    const px = pixelsOf(trimmedCanvas, pixels);
+    if (!px) return null;
+    const { data, width: w, height: h } = px;
 
     const yStart = Math.floor(h * 0.75);
     let bestY = -1, bestL = 0, bestR = -1, bestW = 0;
@@ -136,12 +160,10 @@ function detectVisualBase(trimmedCanvas) {
  *
  * Returns null if anything looks degenerate.
  */
-function detectTopDiamondGeometry(canvas) {
-    const w = canvas.width;
-    const h = canvas.height;
-    let data;
-    try { data = canvas.getContext('2d').getImageData(0, 0, w, h).data; }
-    catch { return null; }
+function detectTopDiamondGeometry(canvas, pixels) {
+    const px = pixelsOf(canvas, pixels);
+    if (!px) return null;
+    const { data, width: w, height: h } = px;
 
     const lefts  = new Int32Array(h);
     const rights = new Int32Array(h);
@@ -211,12 +233,10 @@ function detectTopDiamondGeometry(canvas) {
  * by horizontal centre because the iso projection puts the left face on
  * the left half of the silhouette and the right face on the right half.
  */
-function sampleSideWallColors(canvas, geo) {
-    const w = canvas.width;
-    const h = canvas.height;
-    let data;
-    try { data = canvas.getContext('2d').getImageData(0, 0, w, h).data; }
-    catch { return null; }
+function sampleSideWallColors(canvas, geo, pixels) {
+    const px = pixelsOf(canvas, pixels);
+    if (!px) return null;
+    const { data, width: w, height: h } = px;
 
     const center = Math.round((geo.xMin + geo.xMax) / 2);
     const yStart = Math.min(h - 1, geo.frontCornerY + Math.round(geo.diamondWidth / 16));
@@ -302,8 +322,8 @@ function paintCleanSideWalls(ctx, isoW, isoH, sideH, colors) {
  * cell-in-front via the renderer's painter's-order pass, and the outer
  * front-edge cells expose a clean continuous slab.
  */
-function renderTerrainTile(sourceCanvas, geo, isoW, isoH) {
-    const colors = sampleSideWallColors(sourceCanvas, geo);
+function renderTerrainTile(sourceCanvas, geo, isoW, isoH, pixels) {
+    const colors = sampleSideWallColors(sourceCanvas, geo, pixels);
     // Use the source's actual side-wall thickness (scaled to cell) but
     // cap it at the iso height so a back-row cell's slab is fully
     // covered by the cell directly in front.
@@ -345,8 +365,8 @@ function renderTerrainTile(sourceCanvas, geo, isoW, isoH) {
  * it (sampled from the wooden planter), and the plants/stalks above are
  * drawn at the same scale extending upward from the diamond's back corner.
  */
-function renderTileLikeObject(sourceCanvas, geo, isoW, isoH) {
-    const colors = sampleSideWallColors(sourceCanvas, geo);
+function renderTileLikeObject(sourceCanvas, geo, isoW, isoH, pixels) {
+    const colors = sampleSideWallColors(sourceCanvas, geo, pixels);
     const scale = isoW / geo.diamondWidth;
     const aiSideH = Math.max(0, sourceCanvas.height - geo.frontCornerY);
     const sideH = Math.max(6, Math.min(isoH, Math.round(aiSideH * scale)));
@@ -453,9 +473,9 @@ export function imageToAsset(image, footprint, kind, options = {}) {
     const baseDrop = flatBase ? cellIsoH : cellIsoH / 2;
 
     if (kind === 'terrain' && tileLike) {
-        const geo = detectTopDiamondGeometry(trimmed.canvas);
+        const geo = detectTopDiamondGeometry(trimmed.canvas, trimmed.pixels);
         if (geo) {
-            const tile = renderTerrainTile(trimmed.canvas, geo, cellIsoW, cellIsoH);
+            const tile = renderTerrainTile(trimmed.canvas, geo, cellIsoW, cellIsoH, trimmed.pixels);
             return {
                 canvas: tile.canvas,
                 width:  tile.canvas.width,
@@ -502,9 +522,9 @@ export function imageToAsset(image, footprint, kind, options = {}) {
     }
 
     if (tileLike) {
-        const geo = detectTopDiamondGeometry(trimmed.canvas);
+        const geo = detectTopDiamondGeometry(trimmed.canvas, trimmed.pixels);
         if (geo) {
-            const tile = renderTileLikeObject(trimmed.canvas, geo, isoW, isoH);
+            const tile = renderTileLikeObject(trimmed.canvas, geo, isoW, isoH, trimmed.pixels);
             return {
                 canvas: tile.canvas,
                 width:  tile.canvas.width,
@@ -516,7 +536,7 @@ export function imageToAsset(image, footprint, kind, options = {}) {
         // fall through to base-detection path
     }
 
-    const base = flatBase ? null : detectVisualBase(trimmed.canvas);
+    const base = flatBase ? null : detectVisualBase(trimmed.canvas, trimmed.pixels);
     let displayW, displayH, anchorX, anchorY;
     if (base) {
         const scale = isoW / base.width;
@@ -534,6 +554,9 @@ export function imageToAsset(image, footprint, kind, options = {}) {
 
     return {
         canvas: trimmed.canvas,
+        // Shared pixel readback, so the loader's contact-point scan doesn't
+        // read the canvas back a second time. Dropped once the asset is built.
+        pixels: trimmed.pixels,
         width:  displayW,
         height: displayH,
         anchorX,
@@ -555,7 +578,7 @@ const IS_LOCAL_DEV = typeof location !== 'undefined' &&
     /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])$/.test(location.hostname);
 const SESSION_BUST = IS_LOCAL_DEV ? Date.now().toString(36) : null;
 
-function _bust(src) {
+export function bustUrl(src) {
     return SESSION_BUST ? `${src}${src.includes('?') ? '&' : '?'}v=${SESSION_BUST}` : src;
 }
 
@@ -565,7 +588,7 @@ export function loadImageElement(src) {
         img.onload  = () => resolve(img);
         img.onerror = () => reject(new Error(`Image not found: ${src}`));
         img.decoding = 'async';
-        img.src = _bust(src);
+        img.src = bustUrl(src);
     });
 }
 
@@ -582,7 +605,7 @@ export async function loadImageBitmap(src) {
     if (typeof createImageBitmap !== 'function' || typeof fetch !== 'function') {
         return loadImageElement(src);
     }
-    const resp = await fetch(_bust(src));
+    const resp = await fetch(bustUrl(src));
     if (!resp.ok) throw new Error(`Image not found: ${src} (${resp.status})`);
     const blob = await resp.blob();
     return createImageBitmap(blob);

@@ -141,45 +141,72 @@ const AEGEAN_MANIFEST = [
  * bare. That's the load-bearing invariant: a placed object or a save file
  * always resolves to exactly the art it was made with, no matter which
  * theme happens to be active in the palette. Because of it, a village can
- * even mix assets from several themes, and rendering just works — which is
- * why the loader eagerly loads *every* theme's assets at boot (see
- * `ALL_ASSETS`).
+ * even mix assets from several themes, and rendering just works. Theme ART is
+ * loaded lazily (assetLoader.js); the metadata index (`ASSET_INDEX`) always
+ * spans every theme.
  *
- * Nordic is PARTIALLY themed: `deriveTheme` clones the Aegean entries under
- * the `nord_` prefix. Entries whose bare id is listed in `NORDIC_REAL_ART`
- * point at their own bespoke `assets/nord_*.png`; every other entry is still a
- * stub reusing the Aegean source PNG, so the theme switcher stays fully
- * functional while the art set is filled in. To ship more real Nordic art:
- * drop the trimmed `assets/nord_<id>.png` in and add its bare id to the set.
+ * Deriving a theme: `deriveTheme` clones the Aegean entries (footprints,
+ * flags, categories) under a new prefix, so every theme offers exactly the same
+ * pieces and `reThemeAssetId` can map gmk_house ↔ nord_house. Each theme then
+ * declares where its art comes from (`ownArt`) and may override any field per
+ * bare id (`overrides`: display name, sizeScale, …). Adding a future theme is
+ * one `deriveTheme(...)` call + one THEMES row + its PNGs — nothing else in the
+ * engine is theme-specific.
  */
 // The Aegean theme keeps the historical `gmk_` ("generated Mykonos") id slug
 // so existing saves — whose placed objects reference gmk_* ids — keep resolving.
 const AEGEAN_PREFIX = 'gmk_';
 const NORDIC_PREFIX  = 'nord_';
 
-// Bare ids (no theme prefix) that have hand-drawn Nordic PNGs on disk.
-const NORDIC_REAL_ART = new Set([
-    'altar', 'blue_railing', 'cube_house', 'gate_fence', 'house',
-    'terrace_house', 'tower_chapel', 'two_story',
-    'hanging_lantern', 'main_chapel', 'pergola_house', 'villa', 'well',
-    'archway', 'bench', 'corner_wall', 'pebbles', 'small_bridge',
-]);
-
-function deriveTheme(baseManifest, prefix, realArt = new Set()) {
+/**
+ * Clone `baseManifest` (Aegean) under `prefix`.
+ *   ownArt: true → every entry points at its own `assets/<prefix><bare>.png`;
+ *           a Set of bare ids → only those do, the rest reuse the base PNG
+ *           (a stub, handy while a theme's art set is being filled in);
+ *           false → pure stub.
+ *   overrides: { [bareId]: partialEntry } — per-theme tweaks. Use them for
+ *           display names and for sizeScale where a piece's silhouette needs
+ *           a different cell occupancy to read at the same size as its twin.
+ */
+function deriveTheme(baseManifest, prefix, { ownArt = false, overrides = {} } = {}) {
     return baseManifest.map(entry => {
         const bare = entry.id.slice(AEGEAN_PREFIX.length);
         const id = prefix + bare;
+        const hasArt = ownArt === true || (ownArt instanceof Set && ownArt.has(bare));
         return {
             ...entry,
             id,
-            // Real bespoke art points at its own PNG; otherwise reuse the
-            // Aegean source PNG until that asset is drawn for the theme.
-            filename: realArt.has(bare) ? `${id}.png` : entry.filename,
+            filename: hasArt ? `${id}.png` : entry.filename,
+            ...(overrides[bare] || {}),
         };
     });
 }
 
-const NORDIC_MANIFEST = deriveTheme(AEGEAN_MANIFEST, NORDIC_PREFIX, NORDIC_REAL_ART);
+// Nordic: a full bespoke set rendered by tools/nordic/ (voxel models → PNG),
+// cobalt-on-cream like Aegean but with Nordic shapes — steep gables, board
+// siding, stave church, Bryggen row houses, cairns, snow-capped granite.
+const NORDIC_MANIFEST = deriveTheme(AEGEAN_MANIFEST, NORDIC_PREFIX, {
+    ownArt: true,
+    overrides: {
+        cube_house:     { name: 'A-Frame Cabin' },
+        terrace_house:  { name: 'Row Houses' },
+        pergola_house:  { name: 'Porch House' },
+        villa:          { name: 'Manor' },
+        altar:          { name: 'Rune Stone' },
+        tower_chapel:   { name: 'Bell Tower' },
+        main_chapel:    { name: 'Church' },
+        archway:        { name: 'Lychgate' },
+        storage_box:    { name: 'Sea Chest' },
+        pottery_jar:    { name: 'Stoneware Jug', sizeScale: 0.45 },
+        terracotta_pot: { name: 'Fir Planter' },
+        stone_pile:     { name: 'Cairn' },
+        blue_railing:   { name: 'Railing' },
+        // Silhouettes the loader measures differently from their Aegean twin
+        // (no slab-like foot / non-square strip): tuned to read the same size.
+        bench:          { sizeScale: 0.85 },
+        low_wall:       { sizeScale: 0.80 },
+    },
+});
 
 export const THEMES = Object.freeze([
     // The Aegean theme's persisted `id` slug stays 'mykonos' (and its assets

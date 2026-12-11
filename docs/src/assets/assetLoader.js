@@ -19,7 +19,7 @@ import {
     getThemeManifest,
     NEUTRAL_MANIFEST,
 } from './assetManifest.js';
-import { imageToAsset, loadImageElement, loadImageBitmap } from './imageToAsset.js';
+import { imageToAsset, loadImageElement, bustUrl } from './imageToAsset.js';
 import { renderVoxels } from './voxelRenderer.js';
 
 // Built assets, keyed by absolute id. Populated incrementally as themes are
@@ -55,6 +55,70 @@ function _entrySignature(entry) {
     ].join('|');
 }
 
+/**
+ * ── Parallel download pipeline ──────────────────────────────────────
+ *
+ * Downloads used to be awaited one PNG at a time, so a cold first visit paid a
+ * full network round trip per asset, in series. Now every PNG a load pass needs
+ * is requested up front through a small bounded pool (browsers cap per-host
+ * HTTP/1.1 connections at ~6 anyway; HTTP/2 multiplexes), while decoding and
+ * processing still happen in order on the main thread. Requests are keyed by
+ * URL, so themes sharing a source PNG share one download.
+ */
+const FETCH_CONCURRENCY = 6;
+const _blobRequests = new Map();   // url → Promise<Blob>
+const _fetchQueue = [];
+let _activeFetches = 0;
+
+function _pumpFetches() {
+    while (_activeFetches < FETCH_CONCURRENCY && _fetchQueue.length) {
+        const job = _fetchQueue.shift();
+        _activeFetches++;
+        fetch(bustUrl(job.url))
+            .then(r => {
+                if (!r.ok) throw new Error(`Image not found: ${job.url} (${r.status})`);
+                return r.blob();
+            })
+            .then(job.resolve, job.reject)
+            .finally(() => { _activeFetches--; _pumpFetches(); });
+    }
+}
+
+/** Queue a download (deduped by URL while in flight/unconsumed). */
+function requestBlob(url) {
+    let p = _blobRequests.get(url);
+    if (p) return p;
+    p = new Promise((resolve, reject) => {
+        _fetchQueue.push({ url, resolve, reject });
+    });
+    // A failed download is handled by the procedural fallback; don't leave an
+    // unhandled rejection behind if nobody has awaited it yet.
+    p.catch(() => {});
+    _blobRequests.set(url, p);
+    _pumpFetches();
+    return p;
+}
+
+/** Start downloading every PNG these entries need, in order. */
+function prefetchEntries(entries) {
+    for (const entry of entries) {
+        if (entry.filename) requestBlob(`assets/${entry.filename}`);
+    }
+}
+
+async function _decode(url) {
+    if (typeof createImageBitmap !== 'function' || typeof fetch !== 'function') {
+        return loadImageElement(url);
+    }
+    // Decode off the main thread; the result is a drawImage source. The blob
+    // is released once decoded (the HTTP cache still has it if needed again).
+    try {
+        return await createImageBitmap(await requestBlob(url));
+    } finally {
+        _blobRequests.delete(url);
+    }
+}
+
 /** Build one manifest entry into a draw-ready asset, or null if it can't. */
 async function _processEntry(entry) {
     const meta = {
@@ -75,7 +139,7 @@ async function _processEntry(entry) {
         try {
             // Decode off the main thread (createImageBitmap); falls back to an
             // HTMLImageElement where unsupported. Either is a drawImage source.
-            const img = await loadImageBitmap(`assets/${entry.filename}`);
+            const img = await _decode(`assets/${entry.filename}`);
             record = imageToAsset(img, entry.footprint, entry.kind, {
                 sizeScale: entry.sizeScale ?? 1,
                 tileLike:  entry.tileLike === true,
@@ -118,10 +182,13 @@ async function _processEntry(entry) {
             built.shadowBlurred = shadow.blurred;
         }
         if (meta.shadowStyle === 'contact') {
-            built.contactPoints = buildContactPoints(record.canvas, record.width, record.height);
+            built.contactPoints = buildContactPoints(record.canvas, record.width, record.height, record.pixels);
         }
     }
 
+    // The pixel readback was only needed while building; don't keep a second
+    // copy of every asset's pixels alive for the whole session.
+    delete built.pixels;
     return built;
 }
 
@@ -157,6 +224,8 @@ function collectEntries(themeIds) {
  */
 async function _processEntries(entries, onProgress = () => {}, onEach = null) {
     const total = entries.length;
+    // Kick off every download now; processing below consumes them in order.
+    prefetchEntries(entries);
     let imageCount = 0, fallbackCount = 0, reuseCount = 0;
     let lastYield = performance.now();
 
@@ -243,6 +312,11 @@ export async function loadThemesForBoot(themeIds, criticalIds, {
     for (const entry of collectEntries(themeIds)) {
         (want.has(entry.id) ? critical : rest).push(entry);
     }
+
+    // Queue every download now — critical first, so the rest only use
+    // connections the critical set isn't — then block on the critical set.
+    prefetchEntries(critical);
+    prefetchEntries(rest);
 
     // Blocking: only what the first frame needs. Reported on the loading bar.
     await _processEntries(critical, onProgress);
@@ -380,18 +454,18 @@ function buildShadowCanvas(srcCanvas, displayW, displayH) {
  * We look for tall opaque column clusters (the posts) and return their
  * bottom-center points scaled into the final draw size.
  */
-function buildContactPoints(srcCanvas, displayW, displayH) {
+function buildContactPoints(srcCanvas, displayW, displayH, pixels = null) {
     if (!srcCanvas || !srcCanvas.width || !srcCanvas.height) return [];
     const w = srcCanvas.width;
     const h = srcCanvas.height;
-    const ctx = srcCanvas.getContext('2d');
-    if (!ctx) return [];
 
-    let data;
-    try {
-        data = ctx.getImageData(0, 0, w, h).data;
-    } catch {
-        return [];
+    let data = pixels && pixels.width === w && pixels.height === h ? pixels.data : null;
+    if (!data) {
+        try {
+            data = srcCanvas.getContext('2d').getImageData(0, 0, w, h).data;
+        } catch {
+            return [];
+        }
     }
 
     let minX = w, minY = h, maxX = -1, maxY = -1;
