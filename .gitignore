@@ -25,3 +25,6 @@ dist/
 # only loads the .png variants; the .webp files are unreferenced
 # byproducts of the asset-export pipeline.
 assets/newAsset/*.webp
+
+# Python bytecode from the dev tools (tools/)
+__pycache__/

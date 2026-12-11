@@ -47,7 +47,10 @@ assets/                 # PNG asset pack (75+ files)
   newAsset/             # New asset variants
 *.ogg                   # 7 sound effects (placement, UI, material categories)
 tools/
-  process_assets.py     # Python script: trims transparent PNG edges
+  process_assets.py     # Python script: trims transparent PNG edges (+ --quantize)
+  optimize_assets.py    # Caps every shipped PNG at its in-game resolution budget
+  asset_manifest_dump.mjs  # Manifest geometry → JSON (input for optimize_assets.py)
+  nordic/               # Voxel renderer + models that generate the Nordic art
 netlify-build.mjs       # Build script → dist/
 netlify.toml            # Netlify config + cache headers
 ```
@@ -93,6 +96,7 @@ Every visible object is a hand-made transparent PNG (this is a hard project rule
    - **Interpreter:** on this Windows box only `python` (C:\Python313) has Pillow — `python3`/`py` don't. `--quantize` takes an explicit value (`--quantize 256`), otherwise argparse eats the next filename as its argument.
    - **Filename must equal the asset id** (`<id>.png`), since the manifest derives `filename` from `id`. Fix source-name typos before/at this step (e.g. a raw `nord_arcway.png` had to become `nord_archway.png` to match id `nord_archway`).
 4. **Register** the asset in `src/assets/assetManifest.js` (the single source of truth).
+4b. **Resolution budget**: `node tools/asset_manifest_dump.mjs > m.json && python tools/optimize_assets.py m.json --write`. Downscales any shipped PNG that is bigger than the game can ever display (display size × 9 = maxZoom 3 × DPR 3, mirroring `DISPLAY_SUPERSAMPLE`), computing display size exactly like `imageToAsset.js` (slab detection, fitCell, sizeScale). Idempotent; covers every theme automatically. Run it after adding/replacing art — oversized props were the main first-load cost.
 5. **Load**: `assetLoader.js` tries `assets/<filename>`, runs it through `imageToAsset.js` (trim → detect base/diamond geometry → infer anchor), then pre-renders a display canvas + pre-blurred cast-shadow canvas. On load failure it calls the manifest entry's `builder` (procedural fallback in `assetDefinitions.js` / `voxelRenderer.js`).
 6. **Display**: `AssetPalette.js` renders two stacked sections in the right-side palette — a themed section (theme switcher + Buildings/Water/Props tabs, top ~2/3) and a neutral section (Terrain/Nature tabs, bottom ~1/3). Each section has its own swatch grid; the renderer places assets by anchor.
 
@@ -110,25 +114,33 @@ Every visible object is a hand-made transparent PNG (this is a hard project rule
 
 **Adding one asset (same theme):** author `gmk_<id>.png` → drop in `assets/raw_pending/` → `python tools/process_assets.py --pending --quantize 256` → add a one-line entry to `assetManifest.js` with the right category/footprint/flags. No code changes needed elsewhere; the palette and loader pick it up automatically. Optionally add a `builder` fallback in `assetDefinitions.js`.
 
-**Adding Nordic art (or another partially-derived theme):** the `nord_` set is derived from Aegean by `deriveTheme`; an entry only points at its own PNG once its bare id is in `NORDIC_REAL_ART` (`assetManifest.js`). So: trim+quantize the `assets/nord_<id>.png` as above, then add the bare id (e.g. `bench`, `small_bridge`) to `NORDIC_REAL_ART` — no new manifest rows, since it inherits the Aegean entry's footprint/flags. Terrain/nature are neutral (not themed): a new ground tile like `snow` is a single `tileLike` row in `NEUTRAL_MANIFEST` and shows under every theme.
+**Nordic art is generated, not hand-drawn:** `tools/nordic/` is an offline voxel renderer (`voxel.py`: 2:1 projection at the Aegean's 30° camera, bevels, AO, soft shadows), a palette/helpers kit (`kit.py`) and one model per asset (`models.py`, keyed by bare id). `python tools/nordic/build.py [ids…]` renders `assets/raw_pending/nord_<id>.png` (auto-picking resolution to match the Aegean twin's width), then `python tools/process_assets.py --pending --quantize 256` and the resolution-budget step. Raw renders are not kept — the models are the source. Each model mirrors its Aegean twin's composition (slab = footprint, same orientation), so it lands at the same in-game size; per-theme `overrides` in the manifest handle names and the few `sizeScale` tweaks.
 
 ## Themes
 
 Assets are grouped into **themes** — parallel asset sets selectable at runtime from the segmented control at the top of the palette (`#palette-themes`, above the category tabs).
 
-- **Registry**: `THEMES` in `assetManifest.js`. Each theme has an `id`, display `name`, id `prefix`, and a `manifest`. `AEGEAN_MANIFEST` is the authored source of truth (its theme `id` slug is `'mykonos'` and its `prefix` is `gmk_`, both kept for save compat); `NORDIC_MANIFEST` is currently a **stub** derived by `deriveTheme()` — it clones the Aegean entries under the `nord_` prefix but keeps them pointed at the same PNGs, so the switcher is fully functional before any bespoke Nordic art exists.
+- **Registry**: `THEMES` in `assetManifest.js`. Each theme has an `id`, display `name`, id `prefix`, and a `manifest`. `AEGEAN_MANIFEST` is the authored source of truth (its theme `id` slug is `'mykonos'` and its `prefix` is `gmk_`, both kept for save compat); `NORDIC_MANIFEST` is derived by `deriveTheme(AEGEAN_MANIFEST, 'nord_', { ownArt: true, overrides })` — the same pieces/footprints/flags under the `nord_` prefix, each pointing at its own `nord_<bare>.png`, with per-bare-id `overrides` for display names and `sizeScale`.
 - **Neutral Terrain & Nature (theme-independent)**: `terrain` and `nature` are a single shared set with **bare ids** (`grass`, `cypress` — no theme prefix), defined once in `NEUTRAL_MANIFEST`. Ground tiles and plants look the same across themes, so they're excluded from the per-theme manifests, always loaded at boot, and rendered in the palette's own bottom section — untouched by the theme switcher. Their PNGs are named bare too (`assets/grass.png`). Only `buildings`, `water`, and `props` are themed. Use `assetsForCategory(category, themeId)` to get the right entries for a category (neutral set vs. active theme).
 - **Absolute ids (load-bearing invariant)**: every *themed* asset id carries its theme prefix (`gmk_house`, `nord_house`) — never bare (the sole exception is the neutral set above). So a placed object or save always resolves to exactly the art it was made with, and a village may even mix themes. `ASSET_INDEX` (the metadata index) spans the neutral set **and** every theme, so any id resolves to its manifest entry regardless of load state.
-- **Lazy theme loading**: the loader no longer brings in every theme's *art* at boot. `main.js` loads only the packs a save needs — `SaveSystem.peekThemes()` returns the active theme plus any theme referenced by placed objects, always including the default (for the palette + first-run starter). Other themes stream in on first switch via `ensureThemesLoaded()`. Themes that share a source PNG (e.g. the Nordic stub reusing Aegean art) are **deduped** by a signature over filename+geometry: the second theme reuses the first's built canvases instead of re-fetching/re-processing. Because the renderer null-checks every `getAsset`, an as-yet-unloaded theme degrades gracefully rather than crashing.
+- **Lazy theme loading**: the loader no longer brings in every theme's *art* at boot. `main.js` loads only the packs a save needs — `SaveSystem.peekThemes()` returns the active theme plus any theme referenced by placed objects, always including the default (for the palette + first-run starter). Other themes stream in on first switch via `ensureThemesLoaded()`. Themes that share a source PNG (e.g. a partial theme stub reusing Aegean art) are **deduped** by a signature over filename+geometry: the second theme reuses the first's built canvases instead of re-fetching/re-processing. Because the renderer null-checks every `getAsset`, an as-yet-unloaded theme degrades gracefully rather than crashing.
 - **Switching** (`Game.setTheme`) only changes what the palette offers and what *new* placements draw from — already-placed objects are untouched (no destructive re-theming). If the target theme's art isn't loaded yet it is streamed in first (`isThemeLoaded`/`ensureThemesLoaded`), then applied via `_applyTheme`. The current selection is re-anchored to the new theme's equivalent asset via `reThemeAssetId` (gmk_house → nord_house). The active theme is persisted in the save (`SaveSystem`) and restored on load.
 
-**Adding a real theme (e.g. Nordic art, desert):** draw a coherent PNG set in the new style, add the files as `assets/<prefix>_*.png`, and register a `THEMES` entry. For a genuinely distinct set, replace the `deriveTheme` stub with real per-entry `filename`s. The themed categories (`props/water/buildings`) and all geometry conventions stay identical, so a theme is purely new PNGs + a manifest — terrain and nature are shared (neutral) and not part of a theme. Note the starter scene in `src/main.js` hard-codes bare neutral ids (`grass`, `cypress`) plus `gmk_*` building/prop ids for first-run — retheme the themed ones if the default should change.
+**Adding a theme (more are planned):** (1) produce `assets/<prefix><bare>.png` for every Aegean bare id — either hand-made art, or a new models file + palette for the `tools/nordic` renderer (it is theme-agnostic; copy `kit.py`'s palette idea); (2) `const X_MANIFEST = deriveTheme(AEGEAN_MANIFEST, '<prefix>', { ownArt: true /* or a Set while partial */, overrides })`; (3) add a `THEMES` row. Then trim/quantize + run the resolution budget. Nothing else is theme-specific: loader, lazy loading, palette, saves and `reThemeAssetId` all work off `THEMES`. Terrain and nature are shared (neutral) and not part of a theme. Note the starter scene in `src/main.js` hard-codes bare neutral ids (`grass`, `cypress`) plus `gmk_*` building/prop ids for first-run — retheme the themed ones if the default should change.
 
 ## Build
 
 ```bash
 node netlify-build.mjs   # → dist/
 ```
+
+The build also injects a `<link rel="modulepreload">` for every `src/**/*.js` into `dist/index.html` (kills the ES-module import waterfall without a bundler). Image preloads were measured and rejected — they slowed first paint.
+
+## Load-time architecture
+
+- **Parallel downloads** (`assetLoader.js`): every PNG a load pass needs is queued up front in a bounded (6) fetch pool, deduped by URL; decode/processing stays in order. Critical (first-frame) assets are queued before background ones.
+- **One pixel readback per asset** (`imageToAsset.js`): `trimTransparent` reads pixels once (`willReadFrequently` canvas) and the base/diamond/side-wall/contact-point detectors share that buffer.
+- **Resolution budget** (`tools/optimize_assets.py`): see the asset pipeline. Together these took cold first load from ≈7 s → ≈3.8 s interactive and ≈19 s → ≈6 s full palette (Fast-4G profile).
 
 Copies: `index.html`, `styles.css`, `src/`, `assets/`, 7 OGG files.
 Skips: `.DS_Store`, `.webp` duplicates, design references, `tools/`.

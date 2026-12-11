@@ -12,6 +12,26 @@ adopts a formal release process.
 
 ## [Unreleased]
 
+### Designed
+- **A brand-new Nordic theme.** The previous Nordic artwork didn't sit well next
+  to the rest of the island, so it has been replaced with a complete, coherent
+  set: all 41 buildings, water features and props now have bespoke Nordic art in
+  the same cobalt-on-cream voxel style and at the same scale as Aegean. Nordic
+  character comes from the shapes: steep gabled roofs, board siding,
+  a white church with a tall spire, Bryggen-style row houses, a smock windmill,
+  an A-frame cabin, rune stone, cairn, lychgate, sea chest, stoneware jug and
+  snow-capped granite.
+- **Nordic names.** Nordic pieces carry their own names in the palette (Manor,
+  Church, Bell Tower, Rune Stone, Row Houses, A-Frame Cabin, Cairn, …).
+
+### Changed
+- **Much faster first visit.** The island is ready in about half the time on a
+  first visit (≈7 s → ≈3.8 s on a typical 4G connection) and the full palette
+  finishes in about a third of the time (≈19 s → ≈6 s). Artwork now downloads
+  in parallel, the game code arrives in one round instead of several, and every
+  image ships at exactly the resolution the game can show (≈40% less to
+  download), with no visible change at any zoom level.
+
 ### Added
 - **Snow terrain.** A new snowy ground tile joins the shared Terrain palette,
   available under every theme.
