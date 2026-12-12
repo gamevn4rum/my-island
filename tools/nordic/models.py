@@ -658,21 +658,25 @@ def gate_fence():
 
 @model("archway")
 def archway():
-    """Lychgate: two posts and a little cobalt gable roof (opening faces +x)."""
-    m = Model(8, 20, 30)
-    for py in (0, 17):
-        m.box(1, py, 0, 6, py + 3, 2, STONE)
-        m.box(2, py, 2, 5, py + 3, 20, WOOD_DK if py else WOOD2)
-        m.box(2, py, 2, 5, py + 3, 3, WOOD)
-    m.box(2, 0, 18, 5, 20, 20, WOOD)
+    """Lychgate: two posts and a little cobalt gable roof (opening faces +x),
+    standing on a cell-sized flagstone slab. The slab is what the loader
+    measures, so the gate snaps to its cell like the walls do."""
+    n, o = 14, 3  # slab size (voxels); x offset that centres the gate on it
+    m = Model(n, n, 32)
+    slab(m, 0, 0, n, n, h=1, block=2)
+    for py in (0, n - 3):
+        m.box(1 + o, py, 1, 6 + o, py + 3, 3, STONE)
+        m.box(2 + o, py, 3, 5 + o, py + 3, 21, WOOD_DK if py else WOOD2)
+        m.box(2 + o, py, 3, 5 + o, py + 3, 4, WOOD)
+    m.box(2 + o, 0, 19, 5 + o, n, 21, WOOD)
     # knee braces
     for i in range(3):
-        m.put(3, 3 + i, 17 - i, WOOD2)
-        m.put(3, 16 - i, 17 - i, WOOD2)
-    gable_roof_y(m, 1, 0, 6, 20, 20, over=1, gable=WOOD, rows=[COBALT, COBALT2])
+        m.put(3 + o, 3 + i, 18 - i, WOOD2)
+        m.put(3 + o, n - 4 - i, 18 - i, WOOD2)
+    gable_roof_y(m, 1 + o, 0, 6 + o, n, 21, over=1, gable=WOOD, rows=[COBALT, COBALT2])
     # hanging lantern in the opening
-    m.box(3, 9, 15, 4, 10, 18, IRON)
-    lantern(m, 2, 8, 11, s=3)
+    m.box(3 + o, n // 2, 16, 4 + o, n // 2 + 1, 19, IRON)
+    lantern(m, 2 + o, n // 2 - 1, 12, s=3)
     return m, None
 
 

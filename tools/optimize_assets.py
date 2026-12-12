@@ -40,7 +40,7 @@ SUPERSAMPLE = 9        # ceil(maxZoom 3.0 × DPR 3)
 SLACK = 1.10
 
 
-def detect_base_width(img: Image.Image):
+def detect_base_width(img: Image.Image, footprint=None):
     """Port of imageToAsset.js detectVisualBase on the trimmed image."""
     a = img.getchannel("A")
     bbox = a.point(lambda v: 255 if v > 12 else 0).getbbox()
@@ -62,7 +62,15 @@ def detect_base_width(img: Image.Image):
                 break
         if r >= 0 and r - l + 1 > best:
             best = r - l + 1
-    return (best if best >= w * 0.5 else None), w
+    if best < w * 0.5:
+        return None, w
+    if footprint and footprint["w"] != footprint["d"]:
+        # detectRectBase: horizontal extent of a deeper band (non-square slabs).
+        y0 = max(0, int(min(h * 0.75, h - w * 0.6)))
+        band = a.crop((0, y0, w, h)).point(lambda v: 255 if v > 12 else 0).getbbox()
+        if band and band[2] - band[0] >= w * 0.5:
+            return band[2] - band[0], w
+    return best, w
 
 
 def required_width(entry, img):
@@ -77,7 +85,7 @@ def required_width(entry, img):
         return target * SUPERSAMPLE
     if entry["fitCell"] or entry["flatBase"]:
         return target * SUPERSAMPLE
-    base, trimmed_w = detect_base_width(img)
+    base, trimmed_w = detect_base_width(img, fp)
     if base:
         return trimmed_w * (target / base) * SUPERSAMPLE
     return target * SUPERSAMPLE

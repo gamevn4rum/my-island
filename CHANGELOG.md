@@ -25,6 +25,11 @@ adopts a formal release process.
   Church, Bell Tower, Rune Stone, Row Houses, A-Frame Cabin, Cairn, …).
 
 ### Changed
+- **Wide pieces snap to the grid.** Buildings and water features that aren't
+  square (the 3×2 Row Houses / Terrace House, the 2×1 Bridge) were drawn
+  off-centre and spilled out of the cells they occupy. They now sit exactly
+  on their footprint in both themes. The Nordic Lychgate stands on its own
+  flagstone slab and fills its cell instead of overhanging its neighbours.
 - **Much faster first visit.** The island is ready in about half the time on a
   first visit (≈7 s → ≈3.8 s on a typical 4G connection) and the full palette
   finishes in about a third of the time (≈19 s → ≈6 s). Artwork now downloads
