@@ -111,7 +111,7 @@ function pixelsOf(canvas, pixels) {
  * post, a free-standing prop). Callers fall back to a simple width-fit
  * anchor in that case.
  */
-function detectVisualBase(trimmedCanvas, pixels) {
+function detectVisualBase(trimmedCanvas, pixels, footprint) {
     const px = pixelsOf(trimmedCanvas, pixels);
     if (!px) return null;
     const { data, width: w, height: h } = px;
@@ -137,7 +137,58 @@ function detectVisualBase(trimmedCanvas, pixels) {
     }
 
     if (bestY < 0 || bestW < w * 0.5) return null;
-    return { y: bestY, left: bestL, right: bestR, width: bestW };
+    // Square footprints: the widest row is the slab's left/right-corner row,
+    // and its midpoint is the footprint's centre.
+    const base = { width: bestW, cx: (bestL + bestR) / 2, cy: bestY };
+    if (footprint && footprint.w !== footprint.d) {
+        return detectRectBase(data, w, h) ?? base;
+    }
+    return base;
+}
+
+/**
+ * Base detection for NON-SQUARE footprints (a 3×2 row of houses, a 2×1
+ * bridge). Their slab is a parallelogram on screen: the left and right
+ * corners sit at different heights, so no single row spans the full slab,
+ * and the "widest row" both under-measures it and picks the wrong centre.
+ *
+ * Instead take the slab's horizontal extremes and the topmost row at which
+ * each is reached (= the top surface's left and right corners). The centre of
+ * the top surface is the midpoint of those two corners. The search band is
+ * deeper than the square case's 25%: a 2×1 slab's high corner sits up to a
+ * third of the image width above the bottom edge.
+ */
+function detectRectBase(data, w, h) {
+    const yStart = Math.max(0, Math.floor(Math.min(h * 0.75, h - w * 0.6)));
+    const lefts = new Int32Array(h).fill(-1);
+    const rights = new Int32Array(h).fill(-1);
+    let minL = w, maxR = -1;
+    for (let y = yStart; y < h; y++) {
+        const rowOff = y * w * 4;
+        let l = -1, r = -1;
+        for (let x = 0; x < w; x++) {
+            if (data[rowOff + x * 4 + 3] > 12) { l = x; break; }
+        }
+        if (l < 0) continue;
+        for (let x = w - 1; x >= l; x--) {
+            if (data[rowOff + x * 4 + 3] > 12) { r = x; break; }
+        }
+        lefts[y] = l;
+        rights[y] = r;
+        if (l < minL) minL = l;
+        if (r > maxR) maxR = r;
+    }
+    if (maxR < 0 || maxR - minL + 1 < w * 0.5) return null;
+    // Anti-aliased bevels can shave a pixel off the extreme on its first row.
+    const tol = Math.max(1, Math.round(w * 0.004));
+    let leftY = -1, rightY = -1;
+    for (let y = yStart; y < h && (leftY < 0 || rightY < 0); y++) {
+        if (lefts[y] < 0) continue;
+        if (leftY < 0 && lefts[y] <= minL + tol) leftY = y;
+        if (rightY < 0 && rights[y] >= maxR - tol) rightY = y;
+    }
+    if (leftY < 0 || rightY < 0) return null;
+    return { width: maxR - minL + 1, cx: (minL + maxR) / 2, cy: (leftY + rightY) / 2 };
 }
 
 /**
@@ -536,14 +587,17 @@ export function imageToAsset(image, footprint, kind, options = {}) {
         // fall through to base-detection path
     }
 
-    const base = flatBase ? null : detectVisualBase(trimmed.canvas, trimmed.pixels);
+    const base = flatBase ? null : detectVisualBase(trimmed.canvas, trimmed.pixels, footprint);
     let displayW, displayH, anchorX, anchorY;
     if (base) {
         const scale = isoW / base.width;
         displayW = Math.max(1, Math.round(trimmed.width  * scale));
         displayH = Math.max(1, Math.round(trimmed.height * scale));
-        anchorX = ((base.left + base.right) / 2) * scale;
-        anchorY = base.y * scale - cellIsoH / 2;
+        // The slab's centre lands on the footprint's centre, which sits
+        // (w-d)·TW/4 right of and (w+d)·TH/4 below the back corner (the
+        // anchor). For square footprints that is straight below it.
+        anchorX = base.cx * scale - (footprint.w - footprint.d) * TW / 4;
+        anchorY = base.cy * scale - (footprint.w + footprint.d) * TH / 4;
     } else {
         const scale = isoW / trimmed.width;
         displayW = Math.max(1, Math.round(trimmed.width  * scale));

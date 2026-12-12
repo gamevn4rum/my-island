@@ -195,7 +195,8 @@ const NORDIC_MANIFEST = deriveTheme(AEGEAN_MANIFEST, NORDIC_PREFIX, {
         altar:          { name: 'Rune Stone' },
         tower_chapel:   { name: 'Bell Tower' },
         main_chapel:    { name: 'Church' },
-        archway:        { name: 'Lychgate' },
+        // Stands on a cell-sized slab, so it fills the cell to snap like the walls.
+        archway:        { name: 'Lychgate', sizeScale: 1.00 },
         storage_box:    { name: 'Sea Chest' },
         pottery_jar:    { name: 'Stoneware Jug', sizeScale: 0.45 },
         terracotta_pot: { name: 'Fir Planter' },
